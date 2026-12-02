@@ -180711,7 +180711,6 @@ function formatDuration(duration) {
 }
 
 // src/index.ts
-var FEAT_ANNOTATIONS = "hash-mismatch-annotations";
 var ATTR_DETERMINATE_NIX = "detsys.nix_installer.determinate_nix";
 var ATTR_HAS_SYSTEMD = "detsys.nix_installer.has_systemd";
 var ATTR_IN_ACT = "detsys.nix_installer.in_act";
@@ -181500,11 +181499,6 @@ var NixInstallerAction = class extends DetSysAction {
   async annotateMismatches() {
     return withSpan("annotate_mismatches", async (span) => {
       if (!this.determinate) {
-        return;
-      }
-      const active = this.getFeature(FEAT_ANNOTATIONS)?.variant;
-      if (!active) {
-        log_exports.debug("The annotations feature is disabled for this run");
         return;
       }
       try {
