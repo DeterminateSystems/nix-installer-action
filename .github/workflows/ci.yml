@@ -14,6 +14,7 @@ jobs:
     needs:
       - check-dist-up-to-date
       - install-nix
+      - install-no-systemd
       - install-with-non-default-source-inputs
       - install-no-id-token
     # NOTE(cole-h): GitHub treats "skipped" as "OK" for the purposes of required checks on branch
@@ -123,6 +124,8 @@ jobs:
           nix run nixpkgs#hello
       - name: Reinstall Nix
         uses: ./
+        env:
+          TEST_DAEMON_FROM_ENV: from-step-env
         with:
           logger: pretty
           log-directives: nix_installer=trace
@@ -130,6 +133,9 @@ jobs:
           reinstall: true
           extra-conf: |
             use-sqlite-wal = true
+          daemon-env: |
+            TEST_DAEMON_FROM_ENV
+            TEST_DAEMON_INLINE=inline-value
           _internal-strict-mode: true
           determinate: ${{ matrix.determinate }}
       - name: Test `nix` with `$GITHUB_PATH`
@@ -146,6 +152,76 @@ jobs:
           cat -n /etc/nix/nix.conf
           nix config show | grep -E "^trusted-users = .*$USER"
           nix config show | grep -E "^use-sqlite-wal = true"
+      - name: Verify daemon-env via FOD impureEnvVars
+        env:
+          TEST_FOD_NAME: test-daemon-env-${{ matrix.system.nix-system }}-${{ matrix.determinate }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          nix build --no-link --impure --file - <<'EOF'
+          let
+            pkgs = import (builtins.getFlake (toString ./.)).inputs.nixpkgs {
+              system = builtins.currentSystem;
+            };
+          in
+          pkgs.runCommand (builtins.getEnv "TEST_FOD_NAME") {
+            impureEnvVars = [ "TEST_DAEMON_FROM_ENV" "TEST_DAEMON_INLINE" ];
+            outputHashAlgo = "sha256";
+            outputHashMode = "flat";
+            outputHash = "sha256-Jok2eyBcFs4y7UIAlCuLix4mLfxw2byfvHfElpmk8d8=";
+          } ''
+            if [ "''${TEST_DAEMON_FROM_ENV:-}" = "from-step-env" ] &&
+               [ "''${TEST_DAEMON_INLINE:-}" = "inline-value" ]; then
+              printf ok > "$out"
+            else
+              echo >&2 "unexpected daemon env"
+              exit 1
+            fi
+          ''
+          EOF
+
+  install-no-systemd:
+    name: Test daemon-env with force-no-systemd
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./
+        env:
+          TEST_DAEMON_FROM_ENV: from-step-env
+        with:
+          force-no-systemd: true
+          init: none
+          daemon-env: |
+            TEST_DAEMON_FROM_ENV
+            TEST_DAEMON_INLINE=inline-value
+          _internal-strict-mode: true
+      - name: Verify daemon-env via FOD impureEnvVars
+        env:
+          TEST_FOD_NAME: test-daemon-env-no-systemd-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          nix build --no-link --impure --file - <<'EOF'
+          let
+            pkgs = import (builtins.getFlake (toString ./.)).inputs.nixpkgs {
+              system = builtins.currentSystem;
+            };
+          in
+          pkgs.runCommand (builtins.getEnv "TEST_FOD_NAME") {
+            impureEnvVars = [ "TEST_DAEMON_FROM_ENV" "TEST_DAEMON_INLINE" ];
+            outputHashAlgo = "sha256";
+            outputHashMode = "flat";
+            outputHash = "sha256-Jok2eyBcFs4y7UIAlCuLix4mLfxw2byfvHfElpmk8d8=";
+          } ''
+            if [ "''${TEST_DAEMON_FROM_ENV:-}" = "from-step-env" ] &&
+               [ "''${TEST_DAEMON_INLINE:-}" = "inline-value" ]; then
+              printf ok > "$out"
+            else
+              echo >&2 "unexpected daemon env"
+              exit 1
+            fi
+          ''
+          EOF
 
   install-with-non-default-source-inputs:
     name: Install Nix using non-default source-${{ matrix.inputs.key }}
