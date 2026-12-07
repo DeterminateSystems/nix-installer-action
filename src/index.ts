@@ -21,6 +21,14 @@ import {
 import stringArgv from "string-argv";
 
 import { annotateMismatches } from "./annotate.js";
+import {
+  type LaunchDaemonCandidate,
+  formatPosixShellEnvFile,
+  formatSystemdEnvFile,
+  getDarwinLaunchDaemonCandidates,
+  mergePlistEnvironmentVariables,
+  resolveDaemonEnv,
+} from "./daemonEnv.js";
 import { type DEvent, getRecentEvents } from "./events.js";
 import { summarizeFailures } from "./failuresummary.js";
 import { getFixHashes } from "./fixHashes.js";
@@ -55,6 +63,7 @@ const FLAG_PREFER_UPSTREAM_NIX = "--prefer-upstream-nix";
 
 // Pre/post state keys
 const STATE_DAEMONDIR = "DNI_DAEMONDIR";
+const STATE_STARTED_DETACHED = "DNI_STARTED_DETACHED";
 const STATE_START_DATETIME = "DETERMINATE_NIXD_START_DATETIME";
 
 class NixInstallerAction extends DetSysAction {
@@ -63,6 +72,7 @@ class NixInstallerAction extends DetSysAction {
   platform: string;
   nixPackageUrl: string | null;
   backtrace: string | null;
+  daemonEnv: string[] | null;
   extraArgs: string | null;
   extraConf: string[] | null;
   kvm: boolean;
@@ -128,6 +138,8 @@ class NixInstallerAction extends DetSysAction {
     this.platform = platform.getNixPlatform(platform.getArchOs());
     this.nixPackageUrl = inputs.getStringOrNull("nix-package-url");
     this.backtrace = inputs.getStringOrNull("backtrace");
+    const rawDaemonEnv = actionsCore.getMultilineInput("daemon-env", { trimWhitespace: false });
+    this.daemonEnv = rawDaemonEnv.length === 0 ? null : rawDaemonEnv;
     this.extraArgs = inputs.getStringOrNull("extra-args");
     this.extraConf = inputs.getMultilineStringOrNull("extra-conf");
     this.kvm = inputs.getBool("kvm");
@@ -458,14 +470,27 @@ class NixInstallerAction extends DetSysAction {
 
   async install(): Promise<void> {
     return withSpan("install", async (span) => {
+      // Validate and resolve daemon-env before mutating or uninstalling an existing installation.
+      const resolvedDaemonEnv = this.resolveConfiguredDaemonEnv();
       const existingInstall = await this.detectExisting();
       if (existingInstall) {
         if (this.reinstall) {
+          // Clean up action-owned systemd drop-ins so nix-installer's pre-install DirExists check succeeds.
+          await this.cleanupSystemdDaemonEnv();
           // We need to uninstall, then reinstall
           log.info("Nix was already installed, `reinstall` is set, uninstalling for a reinstall");
           await this.executeUninstall();
         } else {
-          // We're already installed, and not reinstalling, just log in to FlakeHub, set GITHUB_PATH and finish early
+          // We're already installed, and not reinstalling, just configure daemon env, log in to FlakeHub, set GITHUB_PATH and finish early
+          if (this.forceNoSystemd) {
+            if (Object.keys(resolvedDaemonEnv).length > 0) {
+              log.warning(
+                "Skipping daemon-env on existing install when running without systemd (use reinstall: true to apply).",
+              );
+            }
+          } else {
+            await this.configureDaemonEnvironment(resolvedDaemonEnv);
+          }
           await this.setGithubPath();
 
           if (this.determinate) {
@@ -496,7 +521,9 @@ class NixInstallerAction extends DetSysAction {
       });
 
       if (this.forceNoSystemd) {
-        await this.spawnDetached();
+        await this.spawnDetached(resolvedDaemonEnv);
+      } else {
+        await this.configureDaemonEnvironment(resolvedDaemonEnv);
       }
 
       await this.setGithubPath();
@@ -507,7 +534,7 @@ class NixInstallerAction extends DetSysAction {
     });
   }
 
-  async spawnDetached(): Promise<void> {
+  async spawnDetached(resolvedDaemonEnv: Record<string, string>): Promise<void> {
     return log.group(
       "spawn_daemon",
       "Directly spawning the daemon, since systemd is not available.",
@@ -527,64 +554,133 @@ class NixInstallerAction extends DetSysAction {
           : "/nix/var/nix/profiles/default/bin/nix-daemon";
         const daemonCliFlags = this.determinate ? ["daemon"] : [];
 
+        const daemonEnvEntries = Object.entries(resolvedDaemonEnv);
+
         let executable: string;
         let args: string[];
+        let loggedCommand: string;
+        let stagedEnvFile: string | null = null;
 
-        if (userInfo().uid === 0) {
+        const isRoot = userInfo().uid === 0;
+        if (isRoot) {
           executable = daemonBin;
           args = daemonCliFlags;
+          loggedCommand = `${executable} ${args.join(" ")}`;
         } else {
           executable = "sudo";
-          args = [daemonBin].concat(daemonCliFlags);
+          if (daemonEnvEntries.length > 0) {
+            const shellEnvContent = formatPosixShellEnvFile(resolvedDaemonEnv);
+            let envFilePath = "";
+            const mkEnvCode = await this.runPrivileged(
+              "sh",
+              [
+                "-c",
+                `tmp=$(mktemp /tmp/nix-daemon-env.XXXXXX) && chmod 0600 "$tmp" && cat > "$tmp" && printf '%s' "$tmp"`,
+              ],
+              {
+                input: Buffer.from(shellEnvContent, "utf8"),
+                silent: true,
+                ignoreReturnCode: true,
+                listeners: {
+                  stdout: (data: Buffer): void => {
+                    envFilePath += data.toString("utf8");
+                  },
+                },
+              },
+            );
+            envFilePath = envFilePath.trim();
+            if (mkEnvCode !== 0 || envFilePath === "") {
+              throw new Error("Failed to stage daemon-env file for detached daemon");
+            }
+            stagedEnvFile = envFilePath;
+
+            const keyNames = daemonEnvEntries.map(([key]) => key).join(",");
+            // Keep file path in positional $1 (cannot collide with valid env var names) and use
+            // `command -p rm` so an exported PATH override cannot break cleanup.
+            args = [
+              "sh",
+              "-ec",
+              `trap 'command -p rm -f -- "$1"' EXIT; . "$1"; command -p rm -f -- "$1"; trap - EXIT; shift; exec "$@"`,
+              "_",
+              envFilePath,
+              daemonBin,
+              ...daemonCliFlags,
+            ];
+            loggedCommand =
+              `sudo [env: ${keyNames}] ${daemonBin} ${daemonCliFlags.join(" ")}`.trim();
+          } else {
+            args = [daemonBin].concat(daemonCliFlags);
+            loggedCommand = `${executable} ${args.join(" ")}`;
+          }
         }
 
         const opts: SpawnOptions = {
           stdio: ["ignore", output, output],
           detached: true,
+          // When spawning via `sudo`, keep caller PATH intact so `sudo` lookup never fails if
+          // `daemon-env` overrides PATH; the staged root env file applies resolvedDaemonEnv after sudo.
           env: {
             ...process.env,
+            ...(isRoot ? resolvedDaemonEnv : {}),
             ...(await this.getTelemetryEnvironment()),
           },
         };
 
         // Display the final command for debugging purposes
         log.debug("Full daemon start command:");
-        log.debug(`${executable} ${args.join(" ")}`);
+        log.debug(loggedCommand);
 
-        // Start the server, and wait for the socket to exist
-        const daemon = spawn(executable, args, opts);
+        const removeStagedEnvFile = async (): Promise<void> => {
+          if (stagedEnvFile !== null) {
+            await this.runPrivileged("rm", ["-f", stagedEnvFile], {
+              silent: true,
+              ignoreReturnCode: true,
+            });
+          }
+        };
 
-        const pidFile = path.join(this.daemonDir, "daemon.pid");
-        if (daemon.pid) {
-          this.setAttribute(ATTR_DAEMON_PID, daemon.pid);
-          await writeFile(pidFile, daemon.pid.toString());
-        }
+        try {
+          const daemon = spawn(executable, args, opts);
+          let spawnError: Error | undefined;
+          daemon.once("error", (spawnErr) => {
+            spawnError = spawnErr;
+          });
 
-        for (let i = 0; i <= 2400; i++) {
-          // Approximately 2 minutes
-          if (daemon.signalCode !== null || daemon.exitCode !== null) {
-            let msg: string;
-            if (daemon.signalCode) {
-              msg = `Daemon was killed by signal ${daemon.signalCode}`;
-            } else {
-              msg = `Daemon exited with code ${daemon.exitCode}`;
+          const pidFile = path.join(this.daemonDir, "daemon.pid");
+          if (daemon.pid) {
+            this.setAttribute(ATTR_DAEMON_PID, daemon.pid);
+            await writeFile(pidFile, daemon.pid.toString());
+            actionsCore.saveState(STATE_STARTED_DETACHED, "true");
+          }
+
+          for (let i = 0; i <= 2400; i++) {
+            // Approximately 2 minutes
+            if (spawnError) {
+              throw spawnError;
+            }
+            if (daemon.signalCode !== null || daemon.exitCode !== null) {
+              const msg = daemon.signalCode
+                ? `Daemon was killed by signal ${daemon.signalCode}`
+                : `Daemon exited with code ${daemon.exitCode}`;
+              throw new Error(msg);
             }
 
-            throw new Error(msg);
+            if (await this.doesTheSocketExistYet()) {
+              break;
+            }
+
+            await setTimeout(50);
           }
 
-          if (await this.doesTheSocketExistYet()) {
-            break;
+          if (!(await this.doesTheSocketExistYet())) {
+            throw new Error("Timed out waiting for the daemon socket to appear.");
           }
 
-          await setTimeout(50);
+          daemon.unref();
+        } catch (err) {
+          await removeStagedEnvFile();
+          throw err;
         }
-
-        if (!(await this.doesTheSocketExistYet())) {
-          throw new Error("Timed out waiting for the daemon socket to appear.");
-        }
-
-        daemon.unref();
       },
     );
   }
@@ -607,6 +703,248 @@ class NixInstallerAction extends DetSysAction {
       // exception there in the way OpenTelemetry defines.
       throw error;
     }
+  }
+
+  private resolveConfiguredDaemonEnv(): Record<string, string> {
+    return resolveDaemonEnv(this.daemonEnv, process.env, (message) => log.warning(message));
+  }
+
+  private async runPrivileged(
+    command: string,
+    args: string[],
+    options?: actionsExec.ExecOptions,
+  ): Promise<number> {
+    const isRoot = userInfo().uid === 0;
+    const executable = isRoot ? command : "sudo";
+    const executableArgs = isRoot ? args : [command, ...args];
+    return actionsExec.exec(executable, executableArgs, options);
+  }
+
+  async configureDaemonEnvironment(resolvedEnv: Record<string, string>): Promise<void> {
+    const keys = Object.keys(resolvedEnv);
+    if (keys.length === 0) {
+      return;
+    }
+
+    return log.group(
+      "configure_daemon_env",
+      `Configuring daemon environment variables (${keys.join(", ")})`,
+      async () => {
+        if (this.isLinux) {
+          await this.configureSystemdDaemonEnv(resolvedEnv);
+        } else if (this.isMacOS) {
+          await this.configureDarwinDaemonEnv(resolvedEnv);
+        }
+      },
+    );
+  }
+
+  private async cleanupSystemdDaemonEnv(): Promise<void> {
+    if (!this.isLinux || !fs.existsSync("/run/systemd/system")) {
+      return;
+    }
+    const dropInDir = "/etc/systemd/system/nix-daemon.service.d";
+    if (!fs.existsSync(dropInDir)) {
+      return;
+    }
+
+    const rmCode = await this.runPrivileged(
+      "rm",
+      ["-f", `${dropInDir}/action-env.conf`, `${dropInDir}/action.env`],
+      {
+        silent: true,
+        ignoreReturnCode: true,
+      },
+    );
+    if (rmCode !== 0) {
+      throw new Error(`Failed to remove systemd daemon-env drop-in files from ${dropInDir}`);
+    }
+    await this.runPrivileged("rmdir", ["--ignore-fail-on-non-empty", dropInDir], {
+      silent: true,
+      ignoreReturnCode: true,
+    });
+  }
+
+  private async configureSystemdDaemonEnv(resolvedEnv: Record<string, string>): Promise<void> {
+    if (this.init === "none" || this.isRunningInAct || this.isRunningInNamespaceRunner) {
+      log.warning(
+        "Skipping systemd daemon-env configuration: init is configured as 'none', so nix-daemon is not managed by systemd.",
+      );
+      return;
+    }
+
+    if (!fs.existsSync("/run/systemd/system")) {
+      log.warning("Skipping systemd daemon-env configuration: systemd is not running.");
+      return;
+    }
+
+    const unitStatus = await actionsExec.exec("systemctl", ["cat", "nix-daemon.service"], {
+      silent: true,
+      ignoreReturnCode: true,
+    });
+    if (unitStatus !== 0) {
+      log.warning(
+        "Skipping systemd daemon-env configuration: nix-daemon.service is not known to systemd.",
+      );
+      return;
+    }
+
+    const dropInDir = "/etc/systemd/system/nix-daemon.service.d";
+    const envFilePath = `${dropInDir}/action.env`;
+    const dropInPath = `${dropInDir}/action-env.conf`;
+    const envFileContent = formatSystemdEnvFile(resolvedEnv);
+    const dropInContent = `[Service]\nEnvironmentFile=${envFilePath}\n`;
+
+    await this.runPrivileged("install", ["-d", "-m", "0755", dropInDir]);
+    // Write secrets to a fresh mktemp file (mode 0600) and atomically replace any existing file.
+    const writeCode = await this.runPrivileged(
+      "sh",
+      [
+        "-c",
+        `tmp=$(mktemp "$1/.action.env.XXXXXX") && trap 'rm -f "$tmp"' EXIT && cat > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$2"`,
+        "_",
+        dropInDir,
+        envFilePath,
+      ],
+      {
+        input: Buffer.from(envFileContent, "utf8"),
+        silent: true,
+        ignoreReturnCode: true,
+      },
+    );
+    if (writeCode !== 0) {
+      throw new Error(`Failed to write systemd daemon environment file at ${envFilePath}`);
+    }
+
+    const dropInCode = await this.runPrivileged("sh", ["-c", 'cat > "$1"', "_", dropInPath], {
+      input: Buffer.from(dropInContent, "utf8"),
+      silent: true,
+      ignoreReturnCode: true,
+    });
+    if (dropInCode !== 0) {
+      throw new Error(`Failed to write systemd daemon drop-in at ${dropInPath}`);
+    }
+
+    await this.runPrivileged("systemctl", ["daemon-reload"]);
+    await this.runPrivileged("systemctl", ["try-restart", "nix-daemon.service"]);
+  }
+
+  private async isLaunchdServiceLoaded(label: string): Promise<boolean> {
+    const code = await this.runPrivileged("launchctl", ["print", `system/${label}`], {
+      silent: true,
+      ignoreReturnCode: true,
+    });
+    return code === 0;
+  }
+
+  private async selectDarwinLaunchDaemonCandidate(): Promise<LaunchDaemonCandidate | null> {
+    const candidates = getDarwinLaunchDaemonCandidates(this.determinate).filter((c) =>
+      fs.existsSync(c.plistPath),
+    );
+    if (candidates.length === 0) {
+      return null;
+    }
+    if (candidates.length > 1) {
+      for (const candidate of candidates) {
+        if (await this.isLaunchdServiceLoaded(candidate.label)) {
+          return candidate;
+        }
+      }
+    }
+    return candidates[0];
+  }
+
+  private async configureDarwinDaemonEnv(resolvedEnv: Record<string, string>): Promise<void> {
+    const candidate = await this.selectDarwinLaunchDaemonCandidate();
+    if (!candidate) {
+      log.warning("Skipping launchd daemon-env configuration: nix-daemon plist not found.");
+      return;
+    }
+
+    const { label, plistPath, sockets } = candidate;
+    let plistJson = "";
+    const readCode = await this.runPrivileged(
+      "/usr/bin/plutil",
+      ["-convert", "json", "-o", "-", plistPath],
+      {
+        silent: true,
+        ignoreReturnCode: true,
+        listeners: {
+          stdout: (data: Buffer): void => {
+            plistJson += data.toString("utf8");
+          },
+        },
+      },
+    );
+    if (readCode !== 0) {
+      throw new Error(`Failed to read launchd plist ${plistPath}`);
+    }
+
+    const updatedPlistJson = mergePlistEnvironmentVariables(plistJson, resolvedEnv);
+    const plistDir = path.dirname(plistPath);
+    // Write updated XML plist via stdin to a root-only 0600 temp file so secrets never enter argv.
+    const writeCode = await this.runPrivileged(
+      "sh",
+      [
+        "-c",
+        `tmp=$(mktemp "$1/.nix-daemon-plist.XXXXXX") && trap 'rm -f "$tmp"' EXIT && /usr/bin/plutil -convert xml1 -o "$tmp" - && chmod 0600 "$tmp" && chown root:wheel "$tmp" && mv -f "$tmp" "$2"`,
+        "_",
+        plistDir,
+        plistPath,
+      ],
+      {
+        input: Buffer.from(updatedPlistJson, "utf8"),
+        silent: true,
+        ignoreReturnCode: true,
+      },
+    );
+    if (writeCode !== 0) {
+      throw new Error(`Failed to update launchd plist ${plistPath}`);
+    }
+
+    if (!(await this.isLaunchdServiceLoaded(label))) {
+      return;
+    }
+
+    const serviceTarget = `system/${label}`;
+    let unloaded = false;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await this.runPrivileged("launchctl", ["bootout", serviceTarget], {
+        silent: true,
+        ignoreReturnCode: true,
+      });
+      if (!(await this.isLaunchdServiceLoaded(label))) {
+        unloaded = true;
+        break;
+      }
+      await setTimeout(500);
+    }
+
+    if (!unloaded) {
+      unloaded = !(await this.isLaunchdServiceLoaded(label));
+    }
+
+    if (!unloaded) {
+      throw new Error(
+        `Timed out waiting for launchd service ${serviceTarget} to unload after bootout`,
+      );
+    }
+
+    await this.runPrivileged("rm", ["-f", ...sockets], { silent: true, ignoreReturnCode: true });
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const isLast = attempt === 9;
+      const code = await this.runPrivileged("launchctl", ["bootstrap", "system", plistPath], {
+        silent: !isLast,
+        ignoreReturnCode: !isLast,
+      });
+      if (code === 0) {
+        break;
+      }
+      await setTimeout(500);
+    }
+
+    await this.runPrivileged("launchctl", ["kickstart", "-k", serviceTarget]);
   }
 
   async summarizeExecution(): Promise<void> {
@@ -959,8 +1297,8 @@ class NixInstallerAction extends DetSysAction {
 
   async cleanupNoSystemd(): Promise<void> {
     return withSpan("cleanup_no_systemd", async (span) => {
-      if (!this.forceNoSystemd) {
-        // Nothing to do, we didn't use the double fork
+      if (actionsCore.getState(STATE_STARTED_DETACHED) !== "true") {
+        // Nothing to do, we didn't spawn a detached daemon
         return;
       }
 

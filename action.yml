@@ -7,6 +7,10 @@ inputs:
   backtrace:
     description: The setting for `RUST_BACKTRACE` (see https://doc.rust-lang.org/std/backtrace/index.html#environment-variables)
     required: false
+  daemon-env:
+    description: |
+      Environment variables to expose to the Nix daemon (one per line: `NAME` to forward from the step environment if set, or `NAME=VALUE`). Useful for Fixed-Output Derivations using `impureEnvVars`.
+    required: false
   determinate:
     description: |
       Whether to install [Determinate Nix](https://determinate.systems/enterprise) and log in to FlakeHub for private Flakes and binary caches.
