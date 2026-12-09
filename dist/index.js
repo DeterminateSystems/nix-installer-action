@@ -182245,20 +182245,21 @@ async function summarizeFailures(events, getLog = getLogFromNix, maxLength = def
   }
   return { logChunks, markdownLines };
 }
-async function getLogFromNix(drv) {
+async function getLogFromNix(drv, env) {
   const output = await getExecOutput("nix", ["log", drv], {
-    silent: true
+    silent: true,
+    env
   });
   return output.stdout;
 }
 
 // src/fixHashes.ts
 
-async function getFixHashes(since) {
+async function getFixHashes(since, env) {
   const output = await getExecOutput(
     "determinate-nixd",
     ["fix", "hashes", "--json", "--since", since],
-    { silent: true }
+    { silent: true, env }
   );
   if (output.exitCode !== 0) {
     throw new Error(
@@ -182686,9 +182687,7 @@ var NixInstallerAction = class extends DetSysAction {
       const exitCode = await exec_exec(binaryPath, this.installerArgs, {
         env: {
           ...executionEnv,
-          ...process.env,
-          // To get $PATH, etc
-          ...await this.getTelemetryEnvironment()
+          ...await this.getChildEnvironment()
         }
       });
       span.setAttribute(ATTR_EXIT_CODE, exitCode);
@@ -182748,6 +182747,7 @@ var NixInstallerAction = class extends DetSysAction {
         const output = (0,external_fs_.openSync)(outputPath, "a");
         const daemonBin = this.determinate ? "/usr/local/bin/determinate-nixd" : "/nix/var/nix/profiles/default/bin/nix-daemon";
         const daemonCliFlags = this.determinate ? ["daemon"] : [];
+        const telemetryEnv = await this.getTelemetryEnvironment();
         let executable;
         let args;
         if ((0,external_os_.userInfo)().uid === 0) {
@@ -182755,15 +182755,14 @@ var NixInstallerAction = class extends DetSysAction {
           args = daemonCliFlags;
         } else {
           executable = "sudo";
-          args = [daemonBin].concat(daemonCliFlags);
+          const keep = Object.keys(telemetryEnv);
+          const preserveEnv = keep.length > 0 ? [`--preserve-env=${keep.join(",")}`] : [];
+          args = [...preserveEnv, daemonBin, ...daemonCliFlags];
         }
         const opts = {
           stdio: ["ignore", output, output],
           detached: true,
-          env: {
-            ...process.env,
-            ...await this.getTelemetryEnvironment()
-          }
+          env: await this.getChildEnvironment()
         };
         log_exports.debug("Full daemon start command:");
         log_exports.debug(`${executable} ${args.join(" ")}`);
@@ -182824,7 +182823,11 @@ var NixInstallerAction = class extends DetSysAction {
       span.setAttribute("detsys.has_mismatches", hasMismatches);
       await this.reportPassFailCount(events);
       const mermaidSummary = makeMermaidReport(events);
-      const failureSummary = await summarizeFailures(events);
+      const childEnv = await this.getChildEnvironment();
+      const failureSummary = await summarizeFailures(
+        events,
+        async (drv) => getLogFromNix(drv, childEnv)
+      );
       const showResults = mermaidSummary || failureSummary || hasMismatches;
       if (showResults) {
         summary.addRaw(
@@ -182930,12 +182933,7 @@ var NixInstallerAction = class extends DetSysAction {
       await log_exports.group("determinate_nixd_login", "Logging in to FlakeHub", async () => {
         try {
           await exec_exec(`determinate-nixd`, ["login", "github-action"], {
-            env: {
-              // To get $PATH, and the OIDC token variables. Node drops the
-              // variables whose value is undefined.
-              ...process.env,
-              ...await this.getTelemetryEnvironment()
-            }
+            env: await this.getChildEnvironment()
           });
           span.setAttribute(ATTR_LOGIN_SUCCEEDED, true);
         } catch (e) {
@@ -182951,9 +182949,7 @@ var NixInstallerAction = class extends DetSysAction {
       const exitCode = await exec_exec(`/nix/nix-installer`, ["uninstall"], {
         env: {
           NIX_INSTALLER_NO_CONFIRM: "true",
-          ...process.env,
-          // To get $PATH, etc
-          ...await this.getTelemetryEnvironment()
+          ...await this.getChildEnvironment()
         }
       });
       span.setAttribute("detsys.exit_code", exitCode);
@@ -182974,7 +182970,9 @@ var NixInstallerAction = class extends DetSysAction {
       } catch {
       }
       try {
-        const exitCode = await exec_exec("nix", ["--version"], {});
+        const exitCode = await exec_exec("nix", ["--version"], {
+          env: await this.getChildEnvironment()
+        });
         if (exitCode === 0) {
           span.setAttribute("detsys.existing_install", true);
           log_exports.info("\x1B[32m Nix is already installed: `nix --version` exited 0 \x1B[33m");
@@ -183145,7 +183143,7 @@ var NixInstallerAction = class extends DetSysAction {
       try {
         log_exports.debug("Getting hash fixes from determinate-nixd");
         const since = getState(STATE_START_DATETIME);
-        const mismatches = await getFixHashes(since);
+        const mismatches = await getFixHashes(since, await this.getChildEnvironment());
         if (mismatches.version !== "v1") {
           throw new Error(
             `Unsupported \`determinate-nixd fix hashes\` output (got ${mismatches.version}, expected v1)`
