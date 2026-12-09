@@ -527,6 +527,8 @@ class NixInstallerAction extends DetSysAction {
           : "/nix/var/nix/profiles/default/bin/nix-daemon";
         const daemonCliFlags = this.determinate ? ["daemon"] : [];
 
+        const telemetryEnv = await this.getTelemetryEnvironment();
+
         let executable: string;
         let args: string[];
 
@@ -535,7 +537,13 @@ class NixInstallerAction extends DetSysAction {
           args = daemonCliFlags;
         } else {
           executable = "sudo";
-          args = [daemonBin].concat(daemonCliFlags);
+
+          // sudo removes the environment. Keep the telemetry variables, so
+          // that the daemon's spans go into this trace.
+          const keep = Object.keys(telemetryEnv);
+          const preserveEnv = keep.length > 0 ? [`--preserve-env=${keep.join(",")}`] : [];
+
+          args = [...preserveEnv, daemonBin, ...daemonCliFlags];
         }
 
         const opts: SpawnOptions = {
@@ -543,7 +551,7 @@ class NixInstallerAction extends DetSysAction {
           detached: true,
           env: {
             ...process.env,
-            ...(await this.getTelemetryEnvironment()),
+            ...telemetryEnv,
           },
         };
 
