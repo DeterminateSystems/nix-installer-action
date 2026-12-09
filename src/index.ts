@@ -22,7 +22,7 @@ import stringArgv from "string-argv";
 
 import { annotateMismatches } from "./annotate.js";
 import { type DEvent, getRecentEvents } from "./events.js";
-import { summarizeFailures } from "./failuresummary.js";
+import { getLogFromNix, summarizeFailures } from "./failuresummary.js";
 import { getFixHashes } from "./fixHashes.js";
 import { makeMermaidReport } from "./mermaid.js";
 
@@ -640,7 +640,10 @@ class NixInstallerAction extends DetSysAction {
       await this.reportPassFailCount(events);
 
       const mermaidSummary = makeMermaidReport(events);
-      const failureSummary = await summarizeFailures(events);
+      const childEnv = await this.getChildEnvironment();
+      const failureSummary = await summarizeFailures(events, async (drv) =>
+        getLogFromNix(drv, childEnv),
+      );
 
       const showResults = mermaidSummary || failureSummary || hasMismatches;
 
