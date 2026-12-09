@@ -440,8 +440,7 @@ class NixInstallerAction extends DetSysAction {
       const exitCode = await actionsExec.exec(binaryPath, this.installerArgs, {
         env: {
           ...executionEnv,
-          ...process.env, // To get $PATH, etc
-          ...(await this.getTelemetryEnvironment()),
+          ...(await this.getChildEnvironment()),
         },
       });
 
@@ -549,10 +548,7 @@ class NixInstallerAction extends DetSysAction {
         const opts: SpawnOptions = {
           stdio: ["ignore", output, output],
           detached: true,
-          env: {
-            ...process.env,
-            ...telemetryEnv,
-          },
+          env: await this.getChildEnvironment(),
         };
 
         // Display the final command for debugging purposes
@@ -796,8 +792,7 @@ class NixInstallerAction extends DetSysAction {
       const exitCode = await actionsExec.exec(`/nix/nix-installer`, ["uninstall"], {
         env: {
           NIX_INSTALLER_NO_CONFIRM: "true",
-          ...process.env, // To get $PATH, etc
-          ...(await this.getTelemetryEnvironment()),
+          ...(await this.getChildEnvironment()),
         },
       });
 
