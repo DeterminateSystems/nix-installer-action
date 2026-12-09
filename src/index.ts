@@ -22,7 +22,7 @@ import stringArgv from "string-argv";
 
 import { annotateMismatches } from "./annotate.js";
 import { type DEvent, getRecentEvents } from "./events.js";
-import { summarizeFailures } from "./failuresummary.js";
+import { getLogFromNix, summarizeFailures } from "./failuresummary.js";
 import { getFixHashes } from "./fixHashes.js";
 import { makeMermaidReport } from "./mermaid.js";
 
@@ -440,8 +440,7 @@ class NixInstallerAction extends DetSysAction {
       const exitCode = await actionsExec.exec(binaryPath, this.installerArgs, {
         env: {
           ...executionEnv,
-          ...process.env, // To get $PATH, etc
-          ...(await this.getTelemetryEnvironment()),
+          ...(await this.getChildEnvironment()),
         },
       });
 
@@ -527,6 +526,8 @@ class NixInstallerAction extends DetSysAction {
           : "/nix/var/nix/profiles/default/bin/nix-daemon";
         const daemonCliFlags = this.determinate ? ["daemon"] : [];
 
+        const telemetryEnv = await this.getTelemetryEnvironment();
+
         let executable: string;
         let args: string[];
 
@@ -535,16 +536,19 @@ class NixInstallerAction extends DetSysAction {
           args = daemonCliFlags;
         } else {
           executable = "sudo";
-          args = [daemonBin].concat(daemonCliFlags);
+
+          // sudo removes the environment. Keep the telemetry variables, so
+          // that the daemon's spans go into this trace.
+          const keep = Object.keys(telemetryEnv);
+          const preserveEnv = keep.length > 0 ? [`--preserve-env=${keep.join(",")}`] : [];
+
+          args = [...preserveEnv, daemonBin, ...daemonCliFlags];
         }
 
         const opts: SpawnOptions = {
           stdio: ["ignore", output, output],
           detached: true,
-          env: {
-            ...process.env,
-            ...(await this.getTelemetryEnvironment()),
-          },
+          env: await this.getChildEnvironment(),
         };
 
         // Display the final command for debugging purposes
@@ -632,7 +636,10 @@ class NixInstallerAction extends DetSysAction {
       await this.reportPassFailCount(events);
 
       const mermaidSummary = makeMermaidReport(events);
-      const failureSummary = await summarizeFailures(events);
+      const childEnv = await this.getChildEnvironment();
+      const failureSummary = await summarizeFailures(events, async (drv) =>
+        getLogFromNix(drv, childEnv),
+      );
 
       const showResults = mermaidSummary || failureSummary || hasMismatches;
 
@@ -764,7 +771,9 @@ class NixInstallerAction extends DetSysAction {
       // it also covers the runs that do not log in at all.
       await log.group("determinate_nixd_login", "Logging in to FlakeHub", async () => {
         try {
-          await actionsExec.exec(`determinate-nixd`, ["login", "github-action"]);
+          await actionsExec.exec(`determinate-nixd`, ["login", "github-action"], {
+            env: await this.getChildEnvironment(),
+          });
           span.setAttribute(ATTR_LOGIN_SUCCEEDED, true);
         } catch (e: unknown) {
           span.setAttribute(ATTR_LOGIN_SUCCEEDED, false);
@@ -783,8 +792,7 @@ class NixInstallerAction extends DetSysAction {
       const exitCode = await actionsExec.exec(`/nix/nix-installer`, ["uninstall"], {
         env: {
           NIX_INSTALLER_NO_CONFIRM: "true",
-          ...process.env, // To get $PATH, etc
-          ...(await this.getTelemetryEnvironment()),
+          ...(await this.getChildEnvironment()),
         },
       });
 
@@ -812,7 +820,9 @@ class NixInstallerAction extends DetSysAction {
       }
 
       try {
-        const exitCode = await actionsExec.exec("nix", ["--version"], {});
+        const exitCode = await actionsExec.exec("nix", ["--version"], {
+          env: await this.getChildEnvironment(),
+        });
 
         if (exitCode === 0) {
           span.setAttribute("detsys.existing_install", true);
@@ -1031,7 +1041,7 @@ class NixInstallerAction extends DetSysAction {
         log.debug("Getting hash fixes from determinate-nixd");
 
         const since = actionsCore.getState(STATE_START_DATETIME);
-        const mismatches = await getFixHashes(since);
+        const mismatches = await getFixHashes(since, await this.getChildEnvironment());
         if (mismatches.version !== "v1") {
           throw new Error(
             `Unsupported \`determinate-nixd fix hashes\` output (got ${mismatches.version}, expected v1)`,

@@ -119,9 +119,13 @@ export async function summarizeFailures(
   return { logChunks, markdownLines };
 }
 
-async function getLogFromNix(drv: string): Promise<string | undefined> {
+export async function getLogFromNix(
+  drv: string,
+  env?: Record<string, string>,
+): Promise<string | undefined> {
   const output = await getExecOutput("nix", ["log", drv], {
     silent: true,
+    env,
   });
 
   return output.stdout;
