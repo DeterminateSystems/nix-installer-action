@@ -26,9 +26,6 @@ import { getLogFromNix, summarizeFailures } from "./failuresummary.js";
 import { getFixHashes } from "./fixHashes.js";
 import { makeMermaidReport } from "./mermaid.js";
 
-// Feature flag names
-const FEAT_ANNOTATIONS = "hash-mismatch-annotations";
-
 // Attributes
 const ATTR_DETERMINATE_NIX = "detsys.nix_installer.determinate_nix";
 const ATTR_HAS_SYSTEMD = "detsys.nix_installer.has_systemd";
@@ -1028,12 +1025,6 @@ class NixInstallerAction extends DetSysAction {
   private async annotateMismatches(): Promise<void> {
     return withSpan("annotate_mismatches", async (span) => {
       if (!this.determinate) {
-        return;
-      }
-
-      const active = this.getFeature(FEAT_ANNOTATIONS)?.variant;
-      if (!active) {
-        log.debug("The annotations feature is disabled for this run");
         return;
       }
 
