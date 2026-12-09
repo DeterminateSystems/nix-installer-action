@@ -1046,7 +1046,7 @@ class NixInstallerAction extends DetSysAction {
         log.debug("Getting hash fixes from determinate-nixd");
 
         const since = actionsCore.getState(STATE_START_DATETIME);
-        const mismatches = await getFixHashes(since);
+        const mismatches = await getFixHashes(since, await this.getChildEnvironment());
         if (mismatches.version !== "v1") {
           throw new Error(
             `Unsupported \`determinate-nixd fix hashes\` output (got ${mismatches.version}, expected v1)`,

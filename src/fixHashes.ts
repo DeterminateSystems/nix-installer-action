@@ -21,11 +21,14 @@ export interface FixHashesOutputV1 {
   readonly files: readonly FileFix[];
 }
 
-export async function getFixHashes(since: string): Promise<FixHashesOutputV1> {
+export async function getFixHashes(
+  since: string,
+  env?: Record<string, string>,
+): Promise<FixHashesOutputV1> {
   const output = await getExecOutput(
     "determinate-nixd",
     ["fix", "hashes", "--json", "--since", since],
-    { silent: true },
+    { silent: true, env },
   );
 
   if (output.exitCode !== 0) {
