@@ -182929,7 +182929,14 @@ var NixInstallerAction = class extends DetSysAction {
       }
       await log_exports.group("determinate_nixd_login", "Logging in to FlakeHub", async () => {
         try {
-          await exec_exec(`determinate-nixd`, ["login", "github-action"]);
+          await exec_exec(`determinate-nixd`, ["login", "github-action"], {
+            env: {
+              // To get $PATH, and the OIDC token variables. Node drops the
+              // variables whose value is undefined.
+              ...process.env,
+              ...await this.getTelemetryEnvironment()
+            }
+          });
           span.setAttribute(ATTR_LOGIN_SUCCEEDED, true);
         } catch (e) {
           span.setAttribute(ATTR_LOGIN_SUCCEEDED, false);

@@ -764,7 +764,9 @@ class NixInstallerAction extends DetSysAction {
       // it also covers the runs that do not log in at all.
       await log.group("determinate_nixd_login", "Logging in to FlakeHub", async () => {
         try {
-          await actionsExec.exec(`determinate-nixd`, ["login", "github-action"]);
+          await actionsExec.exec(`determinate-nixd`, ["login", "github-action"], {
+            env: await this.getChildEnvironment(),
+          });
           span.setAttribute(ATTR_LOGIN_SUCCEEDED, true);
         } catch (e: unknown) {
           span.setAttribute(ATTR_LOGIN_SUCCEEDED, false);
