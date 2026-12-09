@@ -822,7 +822,9 @@ class NixInstallerAction extends DetSysAction {
       }
 
       try {
-        const exitCode = await actionsExec.exec("nix", ["--version"], {});
+        const exitCode = await actionsExec.exec("nix", ["--version"], {
+          env: await this.getChildEnvironment(),
+        });
 
         if (exitCode === 0) {
           span.setAttribute("detsys.existing_install", true);
