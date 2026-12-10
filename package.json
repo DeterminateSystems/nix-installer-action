@@ -29,19 +29,24 @@
     "@actions/core": "^3.0.1",
     "@actions/exec": "^3.0.0",
     "@actions/github": "^9.1.1",
-    "@determinate-systems/detsys-ts": "^2.0.0",
-    "@opentelemetry/semantic-conventions": "^1.43.0",
-    "got": "^14.6.6",
-    "string-argv": "^0.3.2",
-    "vitest": "^5.0.5"
+    "@determinate-systems/detsys-ts": "^2.1.6",
+    "@opentelemetry/semantic-conventions": "^1.45.0",
+    "got": "^16.3.1",
+    "string-argv": "^0.4.0",
+    "vitest": "^5.1.2"
   },
   "devDependencies": {
     "@determinate-systems/oxlint-config": "^1.0.0",
-    "@types/node": "^24.19.2",
-    "@types/uuid": "^9.0.8",
-    "@vercel/ncc": "^0.38.4",
-    "oxlint-tsgolint": "^7.0.2004",
-    "tsup": "^8.5.1",
-    "typescript": "^5.9.3"
+    "@types/node": "^24.19.5",
+    "@types/uuid": "^11.0.0",
+    "@vercel/ncc": "^0.45.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "tsup": "^9.0.0",
+    "typescript": "^6.0.3"
+  },
+  "overrides": {
+    "@actions/glob": {
+      "minimatch": "^11.0.12"
+    }
   }
 }
