@@ -185676,6 +185676,13 @@ ${output.stderr}`
 function truncateDerivation(drv) {
   return drv.replace(/^\/nix\/store\/[a-z0-9]+-/, "").replace(/\.drv$/, "");
 }
+function buildProvenanceTagsConf(determinate, tags) {
+  if (!determinate) {
+    return "";
+  }
+  return `build-provenance-tags = ${JSON.stringify(tags)}
+`;
+}
 
 // src/mermaid.ts
 function makeMermaidReport(events) {
@@ -186013,8 +186020,7 @@ var NixInstallerAction = class extends DetSysAction {
       }
       extraConf += "\n";
     }
-    extraConf += `build-provenance-tags = ${JSON.stringify(this.getBuildProvenanceTags())}
-`;
+    extraConf += buildProvenanceTagsConf(this.determinate, this.getBuildProvenanceTags());
     if (this.extraConf !== null && this.extraConf.length !== 0) {
       extraConf += this.extraConf.join("\n");
       extraConf += "\n";
