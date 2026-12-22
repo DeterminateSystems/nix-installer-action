@@ -25,6 +25,7 @@ import { type DEvent, getRecentEvents } from "./events.js";
 import { getLogFromNix, summarizeFailures } from "./failuresummary.js";
 import { getFixHashes } from "./fixHashes.js";
 import { makeMermaidReport } from "./mermaid.js";
+import { buildProvenanceTagsConf } from "./util.js";
 
 // Attributes
 const ATTR_DETERMINATE_NIX = "detsys.nix_installer.determinate_nix";
@@ -346,7 +347,7 @@ class NixInstallerAction extends DetSysAction {
       }
       extraConf += "\n";
     }
-    extraConf += `build-provenance-tags = ${JSON.stringify(this.getBuildProvenanceTags())}\n`;
+    extraConf += buildProvenanceTagsConf(this.determinate, this.getBuildProvenanceTags());
     if (this.extraConf !== null && this.extraConf.length !== 0) {
       extraConf += this.extraConf.join("\n");
       extraConf += "\n";
